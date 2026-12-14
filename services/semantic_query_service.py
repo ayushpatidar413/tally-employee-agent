@@ -49,7 +49,7 @@ class LLMUnavailable(RuntimeError):
 
 
 def _model_list():
-    primary = (os.getenv("GEMINI_MODEL") or os.getenv("GOOGLE_MODEL") or "gemini-3.6-flash").strip()
+    primary = (os.getenv("GEMINI_MODEL") or os.getenv("GOOGLE_MODEL") or "gemini-3.5-flash").strip()
     extra_raw = os.getenv("GEMINI_FALLBACK_MODELS") or os.getenv("GOOGLE_FALLBACK_MODELS") or "gemini-3.1-flash"
     extra = [m.strip() for m in extra_raw.split(",") if m.strip()]
     out = []
@@ -60,8 +60,8 @@ def _model_list():
 
 
 MODELS = _model_list()
-MAX_RETRIES = 2            # har model par kitni baar try
-LLM_BUDGET_SEC = 40        # ek LLM call ka total max time
+MAX_RETRIES = 1            # har model par kitni baar try
+LLM_BUDGET_SEC = 12        # ek LLM call ka total max time
 COOLDOWN_SEC = 60          # busy model ko itni der skip karo
 DENIED_COOLDOWN_SEC = 60   # auth error ke baad Gemini kitni der skip ho (pehle 900 tha)
 _MODEL_DOWN_UNTIL: dict = {}
@@ -89,7 +89,7 @@ def _cli():
     if _client is None or _client_key != api_key:
         _client = genai.Client(
             api_key=api_key,
-            http_options=types.HttpOptions(timeout=30000),   # 30 sec
+            http_options=types.HttpOptions(timeout=8000),   # 30 sec
         )
         _client_key = api_key
         print(f"[SEMANTIC-LLM] Gemini client ready, key ends with ...{api_key[-4:]}")
@@ -256,6 +256,9 @@ def _llm(system, prompt, as_json):
                 if "429" in message or "resource_exhausted" in message:
                     _MODEL_DOWN_UNTIL[model] = time.time() + COOLDOWN_SEC
                     break
+                if any(k in message for k in ("503", "unavailable", "504", "deadline", "timeout", "timed out", "overloaded")):
+                    _MODEL_DOWN_UNTIL[model] = time.time() + 30   # 503/504 used to be retried on EVERY request
+                    break
 
                 attempt += 1
                 if attempt < MAX_RETRIES:
@@ -286,17 +289,20 @@ def _llm(system, prompt, as_json):
         response = None
         for _try in range(2):
             try:
+                _groq_config = {
+                    "model": groq_model,
+                    "api_key": groq_key,
+                    "temperature": 0,
+                    "timeout": 45,
+                    "max_retries": 0,
+                }
+
                 if "gpt-oss" in str(groq_model):
-                    try:
-                        response = ChatGroq(
-                            model=groq_model, api_key=groq_key, temperature=0,
-                            model_kwargs={"reasoning_effort": os.getenv("GROQ_REASONING_EFFORT", "low")},
-                        ).invoke(_msgs)
-                    except Exception as _effort_exc:
-                        print(f"[SEMANTIC-LLM] Groq reasoning_effort not accepted: {str(_effort_exc)[:120]}")
-                        response = ChatGroq(model=groq_model, api_key=groq_key, temperature=0).invoke(_msgs)
-                else:
-                    response = ChatGroq(model=groq_model, api_key=groq_key, temperature=0).invoke(_msgs)
+                    _groq_config["reasoning_effort"] = os.getenv(
+                        "GROQ_REASONING_EFFORT", "low"
+                    )
+
+                response = ChatGroq(**_groq_config).invoke(_msgs)
                 break
             except Exception as _gx:
                 if _try == 0 and any(k in str(_gx).lower() for k in
@@ -1992,6 +1998,7 @@ def _route(question, datasets, selected_id):
             re.search(r"\b(?:sheet|tab)\b", q, re.I)
             or re.search(r"\b(?:dataset\s+(?:named|called)|(?:named|called)\s+dataset)\b", q, re.I)
             or (tail_norm and re.search(rf"\b{re.escape(tail_norm)}\s+dataset\b", qn, re.I))
+            or (tail_norm and re.fullmatch(rf"(?:show|open|display|view|select|use)\s*{re.escape(tail_norm)}", qn, re.I))
         )
         if (
             explicit_sheet_request
@@ -2672,6 +2679,17 @@ def _product_month_winner_result(df, dataset_id, question):
         return None
     if not (asks_product and asks_month and asks_rank and asks_overall_sales):
         return None
+    def _extract_monthly_top_n(q_text, default=1):
+        m_top = re.search(r"\b(?:top|bottom|first|last)\s+(\d+)\b", str(q_text or "").casefold())
+        if m_top:
+            try:
+                val = int(m_top.group(1))
+                if val > 0:
+                    return val
+            except Exception:
+                pass
+        return default
+
     top_n = _extract_monthly_top_n(question)
 
 
@@ -2688,6 +2706,15 @@ def _product_month_winner_result(df, dataset_id, question):
     for c in [sales] + ([qty] if qty else []) + ([profit] if profit else []):
         d[c] = pd.to_numeric(d[c], errors="coerce")
     d = d.dropna(subset=[product, date, sales])
+
+    def _extract_fy_bounds(q_text):
+        m_fy = re.search(r"\bfy\s*(\d{4})[-/](\d{2,4})\b", str(q_text or "").casefold())
+        if not m_fy:
+            return None
+        y1 = int(m_fy.group(1))
+        y2_raw = int(m_fy.group(2))
+        y2 = y2_raw if y2_raw >= 100 else (y1 // 100) * 100 + y2_raw
+        return pd.Timestamp(y1, 4, 1), pd.Timestamp(y2, 3, 31, 23, 59, 59)
 
     fy_bounds = _extract_fy_bounds(question)
     if fy_bounds:
@@ -2778,6 +2805,17 @@ def _monthly_product_winners_only(df, dataset_id, question):
     ))
     if not (asks_product and asks_monthly and asks_winner):
         return None
+    def _extract_monthly_top_n(q_text, default=1):
+        m_top = re.search(r"\b(?:top|bottom|first|last)\s+(\d+)\b", str(q_text or "").casefold())
+        if m_top:
+            try:
+                val = int(m_top.group(1))
+                if val > 0:
+                    return val
+            except Exception:
+                pass
+        return default
+
     top_n = _extract_monthly_top_n(question)
     product, date = _col("Product", df), _col("Date", df)
     sales = _col("GrossAmount", df) or _col("Sales", df) or _col("Revenue", df)

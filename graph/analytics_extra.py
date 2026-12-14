@@ -587,20 +587,6 @@ def _scope(q, d, dc):
     elif len(ds) == 1:
         d = d[d[dc].dt.normalize() == ds[0][1]]
         notes.append("Date: %s" % ds[0][1].date())
-        m1, m2 = MN.index(mrange.group(1)) + 1, MN.index(mrange.group(3)) + 1
-        g1, g2 = mrange.group(2), mrange.group(4)
-        if g1 or g2:
-            y1 = int(g1 or g2); y2 = int(g2 or g1)
-            if not g2 and (y1, m1) > (y2, m2):
-                y2 += 1
-        else:
-            y2 = ly if re.search(r"\b(current|this)\s+year\b", q) else pick(m2)
-            y1 = y2 if m1 <= m2 else y2 - 1
-            notes.append("Year taken from the data: %d (add a year to change)" % y2)
-        a = pd.Timestamp(y1, m1, 1)
-        b = pd.Timestamp(y2, m2, 1) + pd.offsets.MonthEnd(0)
-        d = d[(d[dc] >= a) & (d[dc] < b + pd.Timedelta(days=1))]
-        notes.append("Scope: %s %d to %s %d" % (MN[m1 - 1].title(), y1, MN[m2 - 1].title(), y2))
     elif qrange:
         q1, q2 = int(qrange.group(1)), int(qrange.group(3))
         g = qrange.group(2) or qrange.group(4)
@@ -5253,6 +5239,28 @@ def _with_corrected(state, corrected):
     return new
 
 
+
+def _is_data_unavailable(out):
+    """Return True only when Analytics Extra explicitly cannot answer."""
+    if not isinstance(out, dict):
+        return False
+
+    result = out.get("result")
+    if not isinstance(result, dict):
+        return False
+
+    status = str(result.get("status") or "").strip().upper()
+    answer = str(
+        result.get("engine_answer") or out.get("answer") or ""
+    ).strip().upper()
+
+    return (
+        status == "DATA_NOT_AVAILABLE"
+        or answer.startswith("DATA_NOT_AVAILABLE:")
+    )
+
+
+
 def wrap_planner(fn):
     def inner(state):
         try:
@@ -5260,6 +5268,13 @@ def wrap_planner(fn):
         except Exception as exc:
             print("[EXTRA PLANNER-SKIP ERROR]", type(exc).__name__, exc)
             out, corrected = None, None
+        if _is_data_unavailable(out):
+            print(
+                "[EXTRA DEFER TO INTENT ENGINE]",
+                (out.get("answer") or "")[:180],
+            )
+            out = None
+
         if out is None:
             return fn(_with_corrected(state, corrected))
         plan = {"status": "OK", "operation": "engine", "filters": [],
@@ -5278,6 +5293,13 @@ def wrap_extra(fn):
         except Exception as exc:
             print("[EXTRA ERROR]", type(exc).__name__, exc)
             out, corrected = None, None
+        if _is_data_unavailable(out):
+            print(
+                "[EXTRA DEFER TO INTENT ENGINE]",
+                (out.get("answer") or "")[:180],
+            )
+            out = None
+
         if out is None:
             return fn(_with_corrected(state, corrected))
         return {**state, "result": out["result"], "error": None}
